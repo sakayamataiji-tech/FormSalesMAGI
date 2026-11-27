@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """マギシステム バッチランナー（claude -p ヘッドレス実行）
 
-input/companies.csv を上から順に処理し、opener/replier/closer を並列起草 → judge で統合 →
+input/companies.csv を上から順に処理し、opener/replier/closer を並列起草 → judge で1案を選抜 →
 差し戻しは最大3回 → output/results.csv に追記する。results.csv に既にある会社はスキップ（再開可能）。
 
 使い方:
@@ -106,7 +106,7 @@ def parse_verdict(text):
     v = {}
     m = re.search(r"##\s*VERDICT(.*)", text, re.S)
     block = m.group(1) if m else ""
-    for key in ("STATUS", "MODE", "TARGET"):
+    for key in ("STATUS", "MODE", "TARGET", "SELECTED"):
         mm = re.search(rf"{key}:\s*(.+)", block)
         v[key] = mm.group(1).strip() if mm else ""
     mm = re.search(r"INSTRUCTION:\s*(.+)", block, re.S)
@@ -133,7 +133,7 @@ def draft_prompt(c, remand=None, prev=None):
 
 
 def judge_prompt(c, drafts):
-    p = ("以下の会社に対する3案を採点し、合成または選抜で最終文面を確定してください。\n\n"
+    p = ("以下の会社に対する3案を採点し、有効な最良の1案を原文のまま選抜してください。合成・修正は禁止です。\n\n"
          "【会社データ】\n"
          f"会社名: {c['会社名']} / 部署: {c['部署']} / 担当者: {c['担当者']} / "
          f"事業内容: {c['事業内容']} / 課題仮説: {c['課題仮説']}\n\n")
@@ -175,20 +175,26 @@ def process(idx, c, args):
                           sys_prompts["judge"], args.judge_model)
             transcript.append(jtxt)
             verdict = parse_verdict(jtxt)
-        if verdict["STATUS"].startswith("ADOPT"):
-            ng = check(verdict["subject"], verdict["body"])
-            fix = 0
-            while ng and fix < 2:
-                fix += 1
-                log(f"{tag} 最終案NG {ng} ({count(verdict['body'])}字) 修正依頼 {fix}")
-                jtxt = claude(judge_prompt(c, drafts) +
-                              f"\n\n【前回のあなたの判決】\n{jtxt}\n\n最終案が絶対条件 {','.join(ng)} に違反しています"
-                              f"（本文{count(verdict['body'])}字）。修正して VERDICT を出し直してください。",
-                              sys_prompts["judge"], args.judge_model)
-                transcript.append(jtxt)
-                verdict = parse_verdict(jtxt)
-                ng = check(verdict["subject"], verdict["body"])
-            note = "絶対条件NG:" + ",".join(ng) if ng else ""
+        if verdict["STATUS"] == "ADOPT":
+            selected = verdict["SELECTED"]
+            if selected in drafts and verdict["MODE"] == "選抜":
+                s, b = parse_draft(drafts[selected])
+                sc = verdict["SCORES"]
+                if not check(s, b) and selected in sc and 0 <= sc[selected] <= 100:
+                    # 裁判官の転記ではなく、起草案の原文を直接採用する。
+                    verdict.update(subject=s, body=b, MODE="選抜")
+                    sc["final"] = sc[selected]
+                    verdict["reason"] = f"採用: {selected} / " + verdict["reason"]
+                    verdict["reason"] = verdict["reason"][:200]
+                    note = ""
+                    break
+            if noverdict_retry < 1:
+                noverdict_retry += 1
+                log(f"{tag} 選抜判決不正 → 再判定")
+                continue
+            verdict.update(subject="", body="", MODE="")
+            verdict["SCORES"]["final"] = 0
+            note = "選抜判決不正・要人手"
             break
         if verdict["STATUS"].startswith("REMAND") and remands < 3 and verdict["TARGET"] in drafts:
             remands += 1
@@ -196,17 +202,10 @@ def process(idx, c, args):
             log(f"{tag} 差し戻し{remands} → {t}")
             drafts[t] = claude(draft_prompt(c, verdict["INSTRUCTION"], drafts[t]), sys_prompts[t], args.draft_model)
             continue
-        # 差し戻し上限 or 解析不能 → 最高点の案を選抜
-        sc = verdict["SCORES"]
-        best = max((k for k in ("opener", "replier", "closer") if k in sc), key=lambda k: sc[k], default=None)
-        if best:
-            s, b = parse_draft(drafts[best])
-            verdict.update(subject=s, body=b, MODE="選抜")
-            verdict["SCORES"]["final"] = sc.get(best, 0)
-            note = "差し戻し上限到達" if remands >= 3 else "判決解析不能・最高点案を選抜"
-        else:
-            verdict.update(subject="", body="", MODE="")
-            note = "失格のみ・要人手"
+        # 有効案を裁判官が選べない場合は、不適格案の自動採用をしない。
+        verdict.update(subject="", body="", MODE="")
+        verdict["SCORES"]["final"] = 0
+        note = "差し戻し上限到達・要人手" if remands >= 3 else "判決解析不能・要人手"
         break
 
     DRAFTS.mkdir(parents=True, exist_ok=True)
